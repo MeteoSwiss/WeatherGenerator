@@ -7,8 +7,6 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-# Input-only ERA5 for ICON forecasting (ICON + ERA5 -> ICON). forcing: True builds no decoder
-# head and gives the stream no targets, so the target_* / pred_head settings below are unused.
 ERA5 :
   healpix_level: 5
   type : anemoi

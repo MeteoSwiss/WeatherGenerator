@@ -163,6 +163,7 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
 
         self.len_timedelta = mode_cfg.time_window_len
         self.step_timedelta = mode_cfg.time_window_step
+        self.sample_stride = int(mode_cfg.get("sample_stride", 1))
         tw = TimeWindowHandler(
             self.mode_cfg.start_date,
             self.mode_cfg.end_date,
@@ -244,6 +245,8 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
             )
             // self.step_timedelta  # as number of indexs
         )
+        if self.sample_stride > 1:
+            max_index = len(self._calc_baseperms(fsm))
 
         available_samples = max_index * self.batch_size  # as number of samples
 
@@ -297,7 +300,8 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         last = int(self.index_range.end)
         last -= (fsm + self.output_offset) * (self.time_step // self.step_timedelta)
 
-        return np.arange(first, last)
+        idxs = np.arange(first, last)
+        return idxs[idxs % self.sample_stride == 0]
 
     def _init_stream_datasets(self, cf) -> dict[StreamName, _Stream]:
         """Load dataset readers for all streams from config."""

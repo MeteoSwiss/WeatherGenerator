@@ -1,0 +1,19 @@
+test_config:
+  start_date: 2024-01-01T00:00
+  end_date: 2024-12-30T18:00
+  shuffle: True
+  samples_per_mini_epoch: 120
+  output:
+    num_samples: 120
+    streams: ['ICON']
+  forecast:
+    num_steps: 1
+
+streams:
+  ICON:
+    max_num_targets: -1
+
+data_loading:
+  num_workers: 4
+  memory_pinning: False
+  rng_seed: 11828
