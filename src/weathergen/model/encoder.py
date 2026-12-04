@@ -12,6 +12,7 @@ import math
 import numpy as np
 import torch
 from astropy_healpix import healpy
+from torch.distributed.tensor import DTensor, distribute_tensor
 from torch.utils.checkpoint import checkpoint
 
 from weathergen.common.config import Config
@@ -179,9 +180,21 @@ class EncoderModule(torch.nn.Module):
             self.ae_local_global_engine = Local2GlobalAssimilationEngine(cf)
 
         # learnable queries
+        self.q_cells = torch.nn.Parameter(self._init_q_cells(), requires_grad=True)
+
+        # query aggregation engine
+        self.ae_aggregation_engine = QueryAggregationEngine(cf, self.num_healpix_cells)
+
+        # global assimilation engine
+        self.ae_global_engine = GlobalAssimilationEngine(cf, self.num_healpix_cells)
+
+    def _init_q_cells(self) -> torch.Tensor:
+        """Initial values of the learnable queries."""
+
+        cf = self.cf
         if cf.ae_local_queries_per_cell:
             s = (self.num_healpix_cells, cf.ae_local_num_queries, cf.ae_global_dim_embed)
-            q_cells = torch.rand(s, requires_grad=True) / cf.ae_global_dim_embed
+            q_cells = torch.rand(s) / cf.ae_global_dim_embed
             # add meta data
             q_cells[:, :, -8:-6] = (
                 (torch.arange(self.num_healpix_cells) / self.num_healpix_cells)
@@ -202,16 +215,26 @@ class EncoderModule(torch.nn.Module):
             q_cells[:, :, -10] = torch.arange(cf.ae_local_num_queries)
         else:
             s = (1, cf.ae_local_num_queries, cf.ae_global_dim_embed)
-            q_cells = torch.rand(s, requires_grad=True) / cf.ae_global_dim_embed
-        self.q_cells = torch.nn.Parameter(q_cells, requires_grad=True)
-
-        # query aggregation engine
-        self.ae_aggregation_engine = QueryAggregationEngine(cf, self.num_healpix_cells)
-
-        # global assimilation engine
-        self.ae_global_engine = GlobalAssimilationEngine(cf, self.num_healpix_cells)
+            q_cells = torch.rand(s) / cf.ae_global_dim_embed
+        return q_cells
 
     def reset_parameters(self) -> None:
+        """Initialise the learnable queries, then rebuild the geometry buffers.
+
+        A model built on the meta device (FSDP) only gets storage from to_empty, so without this
+        the queries of a new encoder would start from uninitialised memory.
+        """
+
+        q_cells = self._init_q_cells().to(device=self.q_cells.device, dtype=self.q_cells.dtype)
+        if isinstance(self.q_cells, DTensor):
+            # same values on every rank: distribute_tensor scatters rank 0's tensor
+            q_cells = distribute_tensor(q_cells, self.q_cells.device_mesh, self.q_cells.placements)
+        with torch.no_grad():
+            self.q_cells.copy_(q_cells)
+
+        self.reset_buffers()
+
+    def reset_buffers(self) -> None:
         """Creates positional embedding for each grid point for each stream used after stream
         embedding, positional embedding for all stream assimilated cell-level local embedding,
         initializing queries for local-to-global adapters, HEALPix neighbourhood based parameter

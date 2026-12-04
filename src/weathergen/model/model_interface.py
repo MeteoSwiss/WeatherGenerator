@@ -351,8 +351,9 @@ def _reinit_missing_modules(
     _geometry_buffers_to_rebuild.
 
     ``kept_module_buffers`` are dropped buffers whose module kept its weights from the checkpoint.
-    That module's own reset_parameters refills them (by convention it does not touch weights); the
-    full re-initialisation below would discard those weights. On the sharded path such buffers are
+    That module's reset_buffers (if it has one; otherwise reset_parameters, which by convention
+    does not touch weights) refills them; the full re-initialisation below would discard those
+    weights. On the sharded path such buffers are
     still on the meta device, since load_state_dict only gave storage to the keys it was passed.
     """
 
@@ -401,7 +402,7 @@ def _reinit_missing_modules(
                 module.register_buffer(name, torch.empty_like(buffer, device="cuda"))
         if is_root():
             logger.info(f"Rebuilding geometry buffers of module kept from checkpoint: {path}")
-        module.reset_parameters()
+        getattr(module, "reset_buffers", module.reset_parameters)()
 
 
 def load_model(cf, model, device, run_id: str, mini_epoch=-1):
