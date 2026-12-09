@@ -192,9 +192,14 @@ def tokenize_spacetime(
     for t in t_unique:
         # data for current time step
         mask = t == rdata.datetimes
-        rdata_cur = IOReaderData(
-            rdata.coords[mask], rdata.geoinfos[mask], rdata.data[mask], rdata.datetimes[mask]
+        # index torch tensors with a torch mask: with a numpy bool mask torch converts the mask
+        # element by element 
+        mask_torch = torch.from_numpy(mask)
+        coords, geoinfos, data = (
+            x[mask_torch] if isinstance(x, torch.Tensor) else x[mask]
+            for x in (rdata.coords, rdata.geoinfos, rdata.data)
         )
+        rdata_cur = IOReaderData(coords, geoinfos, data, rdata.datetimes[mask])
         idxs_cur, idxs_cur_lens = tokenize_space(rdata_cur, token_size, hl, pad_tokens, offset_step)
 
         # collect data for all time steps
