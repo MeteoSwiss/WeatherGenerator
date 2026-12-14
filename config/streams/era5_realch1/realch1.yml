@@ -1,0 +1,38 @@
+# (C) Copyright 2024 WeatherGenerator contributors.
+#
+# This software is licensed under the terms of the Apache Licence Version 2.0
+# which can be obtained at http://www.apache.org/licenses/LICENSE-2.0.
+#
+# In applying this licence, ECMWF does not waive the privileges and immunities
+# granted to it by virtue of its status as an intergovernmental organisation
+# nor does it submit to any jurisdiction.
+
+REALCH1 :
+  type : anemoi
+  filenames : ['mch-realch1-fdb-1km-2005-2025-1h-pl13-ifsnames-v2.0.zarr']
+  stream_id : 1
+  frequency : 06:00:00
+  source_exclude : ['tp_6h', 'tp', 'CAPE_ML', 'CAPE_MU', 'CIN_ML', 'CIN_MU', 'hcc', 'lcc', 'mcc', 'tcc', 'w_50', 'w_100', 'w_150', 'w_200', 'w_250', 'w_300', 'w_400', 'w_500', 'w_600', 'w_700', 'w_850', 'w_925', 'w_1000', 'LPI', 'PLCOV', 'ssrd', 'ssrd_6h', 'strd', 'strd_6h', 'SKC', 'skt']
+  geoinfo_channels : ['cos_latitude', 'cos_longitude', 'sin_latitude',
+                      'sin_longitude', 'cos_julian_day', 'sin_julian_day',
+                      'cos_local_time', 'sin_local_time', 'isor', 'sdor', 'SOILTYP']
+  target : ['q_850', '10u']
+  loss_weight : 1.
+  token_size : 1024
+  tokenize_spacetime : True
+  max_num_targets: 573990
+  embed :
+    net : transformer
+    num_tokens : 1
+    num_heads : 8
+    dim_embed : 512
+    num_blocks : 2
+  embed_target_coords :
+    net : linear
+    dim_embed : 512
+  target_readout :
+    num_layers : 2
+    num_heads : 4
+  pred_head :
+    ens_size : 1
+    num_layers : 1

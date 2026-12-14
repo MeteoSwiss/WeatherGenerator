@@ -4,6 +4,7 @@
 clusters_color_map = {
     # Theme 2
     "santis": "indianred",
+    "balfrin": "salmon",
     "hpc2020": "firebrick",
     "juwels_booster": "lightcoral",
     "leonardo": "lightcoral",
