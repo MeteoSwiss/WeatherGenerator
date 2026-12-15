@@ -1,0 +1,22 @@
+test_config:
+  start_date: 2024-01-01T00:00
+  end_date: 2024-12-31T18:00
+  shuffle: True
+  samples_per_mini_epoch: 120
+  output:
+    num_samples: 5  # per GPU rank
+    streams: ['ICON']
+  forecast:
+    num_steps: 20
+
+streams:
+  ICON:
+    max_num_targets: -1
+
+data_loading:
+  # one 20-step sample is an 18.7 GB batch (28.6 GB peak while loading, ~160 s), and every worker
+  # queues 2: 1 worker keeps a node at ~260 GB of host memory
+  num_workers: 1
+  repeat_data_in_mini_epoch: False  # the training configs repeat; at test, no duplicate inits
+  memory_pinning: False
+  rng_seed: 11828

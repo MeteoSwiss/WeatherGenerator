@@ -1,0 +1,63 @@
+parallelize: true
+
+stages:
+  - name: ae
+    stage: train
+    config_files:
+      - config/config_ae_icon_6h_allvars_full.yml
+    nodes: 8
+    chain_jobs: 4
+    slurm_args:
+      - "--time=12:00:00"
+
+  - name: fcgh2step
+    stage: train
+    from_run_id: STAGE.ae
+    mini_epoch: 300
+    config_files:
+      - config/config_forecasting_icon_6h_allvars_global_halo_2step_full.yml
+    nodes: 8
+    chain_jobs: 5
+    slurm_args:
+      - "--time=12:00:00"
+
+  - name: fcgh8step
+    stage: train
+    from_run_id: STAGE.fcgh2step
+    mini_epoch: 150
+    config_files:
+      - config/config_forecasting_icon_6h_allvars_global_halo_8step_ft_full.yml
+    nodes: 8
+    chain_jobs: 4
+    slurm_args:
+      - "--time=12:00:00"
+
+  - name: aeinf
+    stage: inference
+    from_run_id: STAGE.ae
+    mini_epoch: 300
+    config_files:
+      - config/config_forecasting_icon_era5_6h_i8_e5_f8_r16_ae_inf_2024.yml
+    nodes: 1
+    slurm_args:
+      - "--time=06:00:00"
+
+  - name: fcgh2stepinf
+    stage: inference
+    from_run_id: STAGE.fcgh2step
+    mini_epoch: 150
+    config_files:
+      - config/config_forecasting_icon_6h_allvars_global_halo_inf_2024_8step.yml
+    nodes: 1
+    slurm_args:
+      - "--time=06:00:00"
+
+  - name: fcgh8stepinf
+    stage: inference
+    from_run_id: STAGE.fcgh8step
+    mini_epoch: 50
+    config_files:
+      - config/config_forecasting_icon_6h_allvars_global_halo_inf_2024_20step.yml
+    nodes: 1
+    slurm_args:
+      - "--time=06:00:00"

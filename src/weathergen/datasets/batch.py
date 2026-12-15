@@ -165,6 +165,7 @@ class BatchSamples:
     samples: list[Sample]
     # per-level token counts: {encoder_level -> (steps, samples, streams_L, cells_L)}
     tokens_lens_by_level: dict[int, torch.Tensor] | None
+    global_latents: torch.Tensor | None
     output_steps: int
     output_idxs: list[int]
     device: str | None
@@ -174,6 +175,7 @@ class BatchSamples:
     ) -> None:
         self.samples = [Sample(stream_names) for _ in range(num_samples)]
         self.tokens_lens_by_level = None
+        self.global_latents = None
         self.output_steps = output_steps
         self.output_idxs = output_idxs
         self.device = None
@@ -190,6 +192,8 @@ class BatchSamples:
             if self.tokens_lens_by_level is not None
             else None
         )
+        if self.global_latents is not None:
+            self.global_latents = self.global_latents.to(device, non_blocking=True)
 
         self.device = device
 
@@ -279,6 +283,8 @@ class BatchSamples:
             self.tokens_lens_by_level = {
                 L: t.pin_memory() for L, t in self.tokens_lens_by_level.items()
             }
+        if self.global_latents is not None:
+            self.global_latents = self.global_latents.pin_memory()
 
         return self
 

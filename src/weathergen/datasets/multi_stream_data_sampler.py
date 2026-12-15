@@ -12,9 +12,11 @@ import dataclasses
 import logging
 import pathlib
 from collections.abc import Sequence
+from types import SimpleNamespace
 
 import numpy as np
 import torch
+from numpy.typing import NDArray
 from omegaconf import OmegaConf
 
 from weathergen.common.config import Config
@@ -28,6 +30,7 @@ from weathergen.datasets.data_reader_base import (
     TIndex,
 )
 from weathergen.datasets.data_reader_obs import DataReaderObs
+from weathergen.datasets.global_latent_store import GlobalLatentStore, global_cell_ids
 from weathergen.datasets.healpix_grid import (
     NativeGrid,
     forecast_level,
@@ -129,8 +132,7 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         }
 
         self.grids = {
-            L: NativeGrid(cf, level=L, region=region_for_level(cf, L))
-            for L in self.encoder_levels
+            L: NativeGrid(cf, level=L, region=region_for_level(cf, L)) for L in self.encoder_levels
         }
         # single shared masker; per-call grids come from each tokenizer's grid_source/grid_target
         self.masker = Masker(cf.healpix_level, stage, cf.streams, self.mode_cfg)
@@ -185,6 +187,9 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         # readers first: the index range is then narrowed to what they can actually serve
         self.streams_datasets = self._init_stream_datasets(cf)
         self._narrow_index_range_to_data()
+
+        # global-model latents for the halo: restrict inits to the store, load them per batch
+        self.global_halo = self._init_global_halo(cf)
 
         # check samples per mini epoch
         self.samples_per_mini_epoch = mode_cfg.samples_per_mini_epoch
@@ -245,7 +250,7 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
             )
             // self.step_timedelta  # as number of indexs
         )
-        if self.sample_stride > 1:
+        if self.sample_stride > 1 or self.global_halo is not None:
             max_index = len(self._calc_baseperms(fsm))
 
         available_samples = max_index * self.batch_size  # as number of samples
@@ -301,7 +306,73 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         last -= (fsm + self.output_offset) * (self.time_step // self.step_timedelta)
 
         idxs = np.arange(first, last)
-        return idxs[idxs % self.sample_stride == 0]
+        idxs = idxs[idxs % self.sample_stride == 0]
+        if self.global_halo is not None:
+            idxs = idxs[self._global_halo_available(idxs, fsm)]
+        return idxs
+
+    def _init_global_halo(self, cf) -> SimpleNamespace | None:
+        """Set up the global latent store of ``cf.global_halo`` (None if absent).
+
+        ``inject: false`` only restricts the inits to the store, so runs without the halo mapping
+        (baselines, controls) draw the same inits as runs with it.
+        """
+        cfg = cf.get("global_halo")
+        if cfg is None:
+            return None
+
+        store = GlobalLatentStore(cfg["store"])
+        assert self.output_offset == 1, "global_halo needs forecast offset 1"
+        assert self.time_step % store.step == np.timedelta64(0, "s"), (
+            f"forecast time_step {self.time_step} is not a multiple of the store step {store.step}"
+        )
+        inject = bool(cfg.get("inject", True))
+        if inject:
+            expected = global_cell_ids(self.grid_F.active_to_global, self.grid_F.level, store.level)
+            assert np.array_equal(store.cell_ids, expected), (
+                f"{cfg['store']} holds {store.cell_ids.size} global cells that do not match the "
+                f"{expected.size} ancestors of the forecast grid"
+            )
+            assert store.has_stats, f"{cfg['store']} has no channel statistics"
+
+        gh = SimpleNamespace(
+            store=store,
+            inject=inject,
+            # store steps per forecast-engine call
+            ratio=int(self.time_step // store.step),
+        )
+        if is_root():
+            logger.info(
+                f"global_halo ({self._stage}): store {cfg['store']}, "
+                f"{int(store.available.sum())} inits available, inject={inject}"
+            )
+        return gh
+
+    def _init_times(self, idxs) -> NDArray:
+        tw = self.time_window_handler
+        return tw.t_start + tw.t_window_step * np.asarray(idxs, dtype=np.int64)
+
+    def _global_halo_available(self, idxs, fsm: int) -> NDArray:
+        """Inits whose global latents exist for all ``fsm`` forecast-engine calls."""
+        gh = self.global_halo
+        num_calls = max(int(fsm), 1)
+        assert (num_calls - 1) * gh.ratio < gh.store.num_leads, (
+            f"{num_calls} forecast steps need more than the store's {gh.store.num_leads} leads"
+        )
+        return gh.store.is_available(self._init_times(idxs))
+
+    def _global_latents(self, idx: TIndex, num_calls: int) -> torch.Tensor:
+        """Normalised global latents valid at the input time of each forecast-engine call.
+
+        Call i starts from the state of window [T + i*time_step, ...). The global state k of init
+        b covers [b + k*step, ...), so call i reads (b = T, k = i*ratio).
+        """
+        gh = self.global_halo
+        store = gh.store
+        t0 = self._init_times([idx])[0]
+        leads = np.arange(num_calls) * gh.ratio
+        data = store.get(t0, leads)
+        return torch.from_numpy(store.normalize(data).astype(np.float32))
 
     def _init_stream_datasets(self, cf) -> dict[StreamName, _Stream]:
         """Load dataset readers for all streams from config."""
@@ -859,6 +930,10 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         target_in_steps = np.array([tc.get("num_steps_input", 1) for _, tc in target_cfgs.items()])
         target_in_steps = 1 if len(target_in_steps) == 0 else target_in_steps.max().item()
         batch = self._preprocess_model_batch(batch, source_in_steps, target_in_steps)
+
+        if self.global_halo is not None and self.global_halo.inject:
+            num_calls = len(batch.get_output_idxs())
+            batch.source_samples.global_latents = self._global_latents(idx, num_calls)
 
         return batch
 

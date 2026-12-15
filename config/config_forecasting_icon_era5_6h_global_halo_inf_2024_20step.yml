@@ -1,0 +1,29 @@
+# 20-step (+6 h ... +120 h) inference on 2024 for the global-halo pilot: same window, seed and
+# sample count as the earlier 2024 inferences (config_forecasting_icon_era5_e5_6h_inf_2024_1step.yml).
+# Only inits the global latent store holds are drawn, so the dates differ from those runs; with the
+# same seed, node count and num_workers every run with this overlay is paired. Store on 12-15:
+# 2024-01-01..01-20 only (80 inits -> the sampler cuts the 120 samples to 80). For runs without the
+# halo mapping also set global_halo.inject: False.
+
+test_config:
+  start_date: 2024-01-01T00:00
+  end_date: 2024-12-31T18:00
+  shuffle: True
+  samples_per_mini_epoch: 120
+  output:
+    num_samples: 120
+    streams: ['ICON']
+  forecast:
+    num_steps: 20
+
+global_halo:
+  store: /e/project1/weatherai/sivalingam2/global_latents/sdnbfpve_l5crop_icon_r16.zarr
+
+streams:
+  ICON:
+    max_num_targets: -1
+
+data_loading:
+  num_workers: 4
+  memory_pinning: False
+  rng_seed: 11828

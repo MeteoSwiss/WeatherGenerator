@@ -41,6 +41,7 @@ from weathergen.model.engines import (
     TargetPredictionEngineClassic,
 )
 from weathergen.model.fusion import BranchNorm, create_fusion_module
+from weathergen.model.global_halo import GlobalHaloInjector
 from weathergen.model.latent_regrid import LatentRegridder
 from weathergen.model.layers import MLP, NamedLinear
 from weathergen.model.utils import get_num_parameters, reset_leaf_parameters
@@ -186,6 +187,7 @@ class Model(torch.nn.Module):
         self.fusion_norms: torch.nn.ModuleDict | None = None
         self.fusion: torch.nn.Module | None = None
         self.forecast_engine: ForecastingEngine | IdentityEngine | None = None
+        self.global_halo: GlobalHaloInjector | None = None
         self.pred_heads = None
         self.q_cells: torch.Tensor | None = None
         self.streams: dict[str, typing.Any] = cf.streams
@@ -279,9 +281,43 @@ class Model(torch.nn.Module):
                 f" ({region})"
             )
 
-        # every grid_F cell must be fed by at least one encoder branch
+        # lateral boundaries: halo tokens replaced by mapped global-model latents at every step
+        global_halo = cf.get("global_halo")
+        if global_halo is not None and global_halo.get("inject", True):
+            from_stream = (cf.get("fe_healpix_active_region") or {}).get("from_stream")
+            assert from_stream is not None, (
+                "global_halo needs fe_healpix_active_region.from_stream to define the footprint"
+            )
+            footprint = self.regridders[str(level_of[from_stream])].dst_coverage()
+            self.global_halo = GlobalHaloInjector(
+                self.grid,
+                footprint,
+                level_global=int(global_halo.get("level", 5)),
+                dim_global=int(global_halo.get("dim", 2048)),
+                dim=cf.ae_global_dim_embed,
+                num_aux=self.num_aux_tokens,
+                num_queries=cf.ae_local_num_queries,
+                hidden_factor=global_halo.get("mlp_hidden_factor", 2),
+            )
+            # t0: the mapped lead-0 latents are also a summed branch of the encoder fusion, so
+            # the fusion stage mixes the footprint with global information in the halo
+            assert cf.get("encoder_fusion_mode", "sum") == "sum", (
+                "global_halo adds a summed fusion branch at t0: needs encoder_fusion_mode sum"
+            )
+            if is_root():
+                logger.info(
+                    f"global_halo: {self.global_halo.num_halo} halo cells of {self.grid.num_cells}"
+                    f" take mapped latents of {self.global_halo.num_global_cells} global cells"
+                    f" (level {global_halo.get('level', 5)}) before every forecast step"
+                    " and as a fusion branch at t0"
+                )
+
+        # every grid_F cell must be fed by at least one encoder branch, or be a halo cell that
+        # the global halo fills (at t0 and before every forecast step)
         coverage_masks = np.stack([r.dst_coverage() for r in self.regridders.values()])
         coverage = coverage_masks.sum(axis=0)
+        if self.global_halo is not None:
+            coverage = coverage + self.global_halo.halo_mask()
         assert coverage.min() >= 1, (
             f"{int((coverage == 0).sum())} forecast-grid cells receive no contribution from any "
             "encoder; check the streams' healpix_active_region against fe_healpix_active_region"
@@ -506,6 +542,8 @@ class Model(torch.nn.Module):
             self.fusion.reset_parameters()
         if self.forecast_engine is not None:
             self.forecast_engine.reset_parameters()
+        if self.global_halo is not None:
+            self.global_halo.reset_parameters()
 
     def print_num_parameters(self) -> None:
         """Print number of parameters for entire model and each module used to build the model"""
@@ -578,6 +616,8 @@ class Model(torch.nn.Module):
         print(f" Encoder fusion: {get_num_parameters(self.fusion):,}")
         print(f" Latent prediction heads and pre-norm: {num_params_latent_heads:,}")
         print(f" Forecast engine: {num_params_fe:,}")
+        if self.global_halo is not None:
+            print(f" Global halo mapping: {get_num_parameters(self.global_halo):,}")
         print(" coordinate embedding, prediction networks and prediction heads:")
         zps = zip(
             self.streams.keys(),
@@ -627,6 +667,18 @@ class Model(torch.nn.Module):
             posteriors = posteriors + (
                 posteriors_L if isinstance(posteriors_L, list) else [posteriors_L]
             )
+        if self.global_halo is not None:
+            # global latents of the source window (lead 0) as one more summed branch: mapped
+            # latents in the halo cells, zeros in the footprint
+            assert batch.global_latents is not None, "global_halo needs batch.global_latents"
+            assert batch.get_num_source_steps() == 1, (
+                "global_halo's t0 fusion branch needs one input step"
+            )
+            halo_F = self.global_halo.halo_cells(batch.global_latents[0])
+            cells_list.append(
+                halo_F.expand(cells_list[0].shape[0], -1, -1, -1).to(cells_list[0].dtype)
+            )
+            aux_list.append(torch.zeros_like(aux_list[0]))
         fused_cells, fused_aux = self.fusion(cells_list, aux_list)
         fused = torch.cat([fused_aux, fused_cells], dim=1).flatten(1, 2)
         return fused, posteriors
@@ -660,7 +712,12 @@ class Model(torch.nn.Module):
         # Allow for pushforward trick
         p_fwd = self.cf.training_config.get("forecast", {}).get("pushforward", False)
         # roll-out in latent space, iterate and generate output over requested output steps
-        for step in batch.get_output_idxs():
+        for i_step, step in enumerate(batch.get_output_idxs()):
+            if self.global_halo is not None:
+                # global latents valid at this step's input time (see datasets/global_latent_store)
+                assert batch.global_latents is not None, "global_halo needs batch.global_latents"
+                tokens = self.global_halo(tokens, batch.global_latents[i_step])
+
             without_grad = p_fwd and self.training and step != max(batch.get_output_idxs())
             if without_grad:
                 # Pushforward mode: advance tokens without grad; no decoding with torch.no_grad():
