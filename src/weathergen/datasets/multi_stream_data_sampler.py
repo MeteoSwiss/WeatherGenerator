@@ -30,7 +30,7 @@ from weathergen.datasets.data_reader_base import (
     TIndex,
 )
 from weathergen.datasets.data_reader_obs import DataReaderObs
-from weathergen.datasets.global_latent_store import GlobalLatentStore, global_cell_ids
+from weathergen.datasets.global_latent_hindcasts import GlobalLatentHindcasts
 from weathergen.datasets.healpix_grid import (
     NativeGrid,
     forecast_level,
@@ -188,7 +188,7 @@ class MultiStreamDataSampler(torch.utils.data.IterableDataset):
         self.streams_datasets = self._init_stream_datasets(cf)
         self._narrow_index_range_to_data()
 
-        # global-model latents for the halo: restrict inits to the store, load them per batch
+        # global-model latents for the halo: restrict inits to the hindcasts, load them per batch
         self.global_halo = self._init_global_halo(cf)
 
         # check samples per mini epoch
@@ -312,39 +312,46 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         return idxs
 
     def _init_global_halo(self, cf) -> SimpleNamespace | None:
-        """Set up the global latent store of ``cf.global_halo`` (None if absent).
+        """Set up the global-model hindcasts of ``cf.global_halo`` (None if absent).
 
-        ``inject: false`` only restricts the inits to the store, so runs without the halo mapping
-        (baselines, controls) draw the same inits as runs with it.
+        ``inject: false`` only restricts the inits to those the hindcasts hold, so runs without the
+        halo mapping (baselines, controls) draw the same inits as runs with it.
         """
         cfg = cf.get("global_halo")
         if cfg is None:
             return None
 
-        store = GlobalLatentStore(cfg["store"])
+        hindcasts = GlobalLatentHindcasts(
+            cfg["hindcasts"], self.grid_F.active_to_global, self.grid_F.level
+        )
         assert self.output_offset == 1, "global_halo needs forecast offset 1"
-        assert self.time_step % store.step == np.timedelta64(0, "s"), (
-            f"forecast time_step {self.time_step} is not a multiple of the store step {store.step}"
+        assert self.time_step % hindcasts.step == np.timedelta64(0, "s"), (
+            f"forecast time_step {self.time_step} is not a multiple of the hindcast step "
+            f"{hindcasts.step}"
+        )
+        # the model builds global_halo from these config values
+        assert (hindcasts.level, hindcasts.dim) == (cfg.get("level", 5), cfg.get("dim", 2048)), (
+            f"hindcast latents are level {hindcasts.level}, dim {hindcasts.dim}: set "
+            "global_halo.level / global_halo.dim"
         )
         inject = bool(cfg.get("inject", True))
-        if inject:
-            expected = global_cell_ids(self.grid_F.active_to_global, self.grid_F.level, store.level)
-            assert np.array_equal(store.cell_ids, expected), (
-                f"{cfg['store']} holds {store.cell_ids.size} global cells that do not match the "
-                f"{expected.size} ancestors of the forecast grid"
-            )
-            assert store.has_stats, f"{cfg['store']} has no channel statistics"
+        offsets = [int(o) for o in cfg.get("offsets", [0])]
+        assert offsets and len(set(offsets)) == len(offsets) and min(offsets) >= 0, (
+            f"global_halo.offsets {offsets}: distinct forecast steps >= 0"
+        )
 
         gh = SimpleNamespace(
-            store=store,
+            hindcasts=hindcasts,
             inject=inject,
-            # store steps per forecast-engine call
-            ratio=int(self.time_step // store.step),
+            offsets=offsets,
+            # hindcast steps per forecast-engine call
+            ratio=int(self.time_step // hindcasts.step),
         )
         if is_root():
             logger.info(
-                f"global_halo ({self._stage}): store {cfg['store']}, "
-                f"{int(store.available.sum())} inits available, inject={inject}"
+                f"global_halo ({self._stage}): hindcasts {hindcasts.roots}, "
+                f"{hindcasts.num_available} inits available, {hindcasts.num_cells} global cells, "
+                f"offsets {offsets}, inject={inject}"
             )
         return gh
 
@@ -356,23 +363,28 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         """Inits whose global latents exist for all ``fsm`` forecast-engine calls."""
         gh = self.global_halo
         num_calls = max(int(fsm), 1)
-        assert (num_calls - 1) * gh.ratio < gh.store.num_leads, (
-            f"{num_calls} forecast steps need more than the store's {gh.store.num_leads} leads"
+        assert (num_calls - 1 + max(gh.offsets)) * gh.ratio < gh.hindcasts.num_leads, (
+            f"{num_calls} forecast steps with global_halo.offsets {gh.offsets} need more than the "
+            f"hindcasts' {gh.hindcasts.num_leads} leads"
         )
-        return gh.store.is_available(self._init_times(idxs))
+        return gh.hindcasts.is_available(self._init_times(idxs))
 
     def _global_latents(self, idx: TIndex, num_calls: int) -> torch.Tensor:
-        """Normalised global latents valid at the input time of each forecast-engine call.
+        """Global latents of each forecast-engine call: [num_calls, cells, states * dim].
 
         Call i starts from the state of window [T + i*time_step, ...). The global state k of init
-        b covers [b + k*step, ...), so call i reads (b = T, k = i*ratio).
+        b covers [b + k*step, ...), so offset o of call i reads (b = T, k = (i + o) * ratio): o = 0
+        is the global state at the call's input time, o = 1 the one a forecast step later. The
+        states of the offsets are concatenated along the channels, in the order of the offsets.
         """
         gh = self.global_halo
-        store = gh.store
         t0 = self._init_times([idx])[0]
-        leads = np.arange(num_calls) * gh.ratio
-        data = store.get(t0, leads)
-        return torch.from_numpy(store.normalize(data).astype(np.float32))
+        leads = (np.arange(num_calls)[:, None] + np.asarray(gh.offsets)[None, :]) * gh.ratio
+        unique, pos = np.unique(leads, return_inverse=True)
+        data = gh.hindcasts.get(t0, unique)[pos.reshape(leads.shape)]
+        # [calls, states, cells, dim] -> [calls, cells, states * dim]
+        data = data.transpose(0, 2, 1, 3).reshape(num_calls, data.shape[2], -1)
+        return torch.from_numpy(np.ascontiguousarray(data, dtype=np.float32))
 
     def _init_stream_datasets(self, cf) -> dict[StreamName, _Stream]:
         """Load dataset readers for all streams from config."""

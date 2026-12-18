@@ -281,7 +281,7 @@ class Model(torch.nn.Module):
                 f" ({region})"
             )
 
-        # lateral boundaries: halo tokens replaced by mapped global-model latents at every step
+        # lateral boundaries: halo tokens replaced by global-model latents at every step
         global_halo = cf.get("global_halo")
         if global_halo is not None and global_halo.get("inject", True):
             from_stream = (cf.get("fe_healpix_active_region") or {}).get("from_stream")
@@ -289,6 +289,7 @@ class Model(torch.nn.Module):
                 "global_halo needs fe_healpix_active_region.from_stream to define the footprint"
             )
             footprint = self.regridders[str(level_of[from_stream])].dst_coverage()
+            offsets = list(global_halo.get("offsets", [0]))
             self.global_halo = GlobalHaloInjector(
                 self.grid,
                 footprint,
@@ -297,19 +298,22 @@ class Model(torch.nn.Module):
                 dim=cf.ae_global_dim_embed,
                 num_aux=self.num_aux_tokens,
                 num_queries=cf.ae_local_num_queries,
-                hidden_factor=global_halo.get("mlp_hidden_factor", 2),
+                num_states=len(offsets),
+                hidden_factor=global_halo.get("mlp_hidden_factor", 1),
             )
-            # t0: the mapped lead-0 latents are also a summed branch of the encoder fusion, so
-            # the fusion stage mixes the footprint with global information in the halo
+            # t0: the first step's global latents are also a summed branch of the encoder fusion,
+            # so the fusion stage mixes the footprint with global information in the halo
             assert cf.get("encoder_fusion_mode", "sum") == "sum", (
                 "global_halo adds a summed fusion branch at t0: needs encoder_fusion_mode sum"
             )
             if is_root():
+                how = "as is" if self.global_halo.mlp is None else "concatenated -> MLP"
                 logger.info(
                     f"global_halo: {self.global_halo.num_halo} halo cells of {self.grid.num_cells}"
-                    f" take mapped latents of {self.global_halo.num_global_cells} global cells"
-                    f" (level {global_halo.get('level', 5)}) before every forecast step"
-                    " and as a fusion branch at t0"
+                    f" take the latents of {self.global_halo.num_global_cells} global cells"
+                    f" (level {global_halo.get('level', 5)}, global states at forecast-step"
+                    f" offsets {offsets}, {how}) before every forecast step and as a fusion"
+                    " branch at t0"
                 )
 
         # every grid_F cell must be fed by at least one encoder branch, or be a halo cell that
@@ -668,8 +672,8 @@ class Model(torch.nn.Module):
                 posteriors_L if isinstance(posteriors_L, list) else [posteriors_L]
             )
         if self.global_halo is not None:
-            # global latents of the source window (lead 0) as one more summed branch: mapped
-            # latents in the halo cells, zeros in the footprint
+            # the first forecast step's global latents as one more summed branch: halo latents in
+            # the halo cells, zeros in the footprint
             assert batch.global_latents is not None, "global_halo needs batch.global_latents"
             assert batch.get_num_source_steps() == 1, (
                 "global_halo's t0 fusion branch needs one input step"
@@ -714,7 +718,7 @@ class Model(torch.nn.Module):
         # roll-out in latent space, iterate and generate output over requested output steps
         for i_step, step in enumerate(batch.get_output_idxs()):
             if self.global_halo is not None:
-                # global latents valid at this step's input time (see datasets/global_latent_store)
+                # global latents valid at this step's input time (global_latent_hindcasts.py)
                 assert batch.global_latents is not None, "global_halo needs batch.global_latents"
                 tokens = self.global_halo(tokens, batch.global_latents[i_step])
 

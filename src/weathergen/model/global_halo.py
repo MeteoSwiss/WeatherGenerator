@@ -10,22 +10,22 @@
 """Lateral boundaries for a regional forecast grid from the latents of a global model.
 
 Before every forecast-engine step the halo tokens (forecast-grid cells outside the regional data
-footprint) are replaced by mapped global latents valid at the step's input time. The global latents
-live on a coarser HEALPix level: each halo cell takes its ancestor's token, mapped by an MLP into
-the regional latent space, plus a learned per-cell offset (zero at init) so cells under the same
-ancestor can differ.
+footprint) are replaced by global latents. The global latents live on a coarser HEALPix level:
+each halo cell takes its ancestor's token. With one global state per step (e.g. the one at the
+step's input time) the token is injected as is; several states (concatenated along the channels)
+are mapped to the regional latent width by an MLP.
 """
 
 import numpy as np
 import torch
 from numpy.typing import NDArray
 
-from weathergen.datasets.global_latent_store import global_cell_ids
+from weathergen.datasets.global_latent_hindcasts import global_cell_ids
 from weathergen.model.layers import MLP
 
 
 class GlobalHaloInjector(torch.nn.Module):
-    """Overwrite the halo tokens of ``(B, num_aux + cells * Q, D)`` with mapped global latents."""
+    """Overwrite the halo tokens of ``(B, num_aux + cells * Q, D)`` with global latents."""
 
     def __init__(
         self,
@@ -36,7 +36,8 @@ class GlobalHaloInjector(torch.nn.Module):
         dim: int,
         num_aux: int = 0,
         num_queries: int = 1,
-        hidden_factor: float = 2,
+        num_states: int = 1,
+        hidden_factor: float = 1,
     ) -> None:
         super().__init__()
         footprint = np.asarray(footprint, dtype=bool)
@@ -65,14 +66,24 @@ class GlobalHaloInjector(torch.nn.Module):
         self.register_buffer("token_idx", torch.zeros(token_idx.size, dtype=torch.long))
         self.register_buffer("parent_pos", torch.zeros(halo.size, dtype=torch.long))
 
-        self.mlp = MLP(dim_global, dim, num_layers=2, hidden_factor=hidden_factor)
-        self.pos = torch.nn.Parameter(torch.zeros(halo.size, dim))
+        if num_states == 1:
+            assert dim_global == dim, (
+                f"global latents (dim {dim_global}) are injected as is: need dim {dim}"
+            )
+            self.mlp = None
+        else:
+            self.mlp = MLP(
+                num_states * dim_global,
+                dim,
+                num_layers=2,
+                hidden_factor=hidden_factor,
+                pre_layer_norm=False,
+            )
 
     def reset_parameters(self) -> None:
-        # Linear/LayerNorm leaves are reset by reset_leaf_parameters before this
+        # Linear leaves are reset by reset_leaf_parameters before this
         self.token_idx.data.copy_(torch.from_numpy(self._token_idx_np))
         self.parent_pos.data.copy_(torch.from_numpy(self._parent_pos_np))
-        torch.nn.init.zeros_(self.pos)
 
     def halo_mask(self) -> NDArray:
         """Boolean mask over the forecast-grid cells that are halo (filled by this module)."""
@@ -80,27 +91,28 @@ class GlobalHaloInjector(torch.nn.Module):
         mask[self._halo_np] = True
         return mask
 
-    def _mapped_halo(self, latents: torch.Tensor) -> torch.Tensor:
-        """``(..., num_global_cells, dim_global)`` -> ``(..., num_halo, dim)``."""
+    def _halo(self, latents: torch.Tensor) -> torch.Tensor:
+        """``(..., num_global_cells, num_states * dim_global)`` -> ``(..., num_halo, dim)``."""
         assert latents.shape[-2] == self.num_global_cells, (
             f"{latents.shape[-2]} global cells given, the forecast grid needs "
             f"{self.num_global_cells}"
         )
-        mapped = self.mlp(latents)
-        return mapped[..., self.parent_pos, :] + self.pos.to(mapped.dtype)
+        if self.mlp is not None:
+            latents = self.mlp(latents)
+        return latents[..., self.parent_pos, :]
 
     def halo_tokens(self, latents: torch.Tensor) -> torch.Tensor:
-        """``(..., num_global_cells, dim_global)`` -> ``(..., num_halo * Q, dim)``."""
-        return self._mapped_halo(latents).repeat_interleave(self.num_queries, dim=-2)
+        """``(..., num_global_cells, num_states * dim_global)`` -> ``(..., num_halo * Q, dim)``."""
+        return self._halo(latents).repeat_interleave(self.num_queries, dim=-2)
 
     def halo_cells(self, latents: torch.Tensor) -> torch.Tensor:
         """
-        Fusion branch at t0: ``(num_global_cells, dim_global)`` or
-        ``(B, num_global_cells, dim_global)`` -> ``(B, num_cells, Q, dim)`` holding the mapped
-        latents in the halo cells and zeros in the footprint, to be summed with the encoder
-        branches before the fusion stage.
+        Fusion branch at t0: ``(num_global_cells, num_states * dim_global)`` or
+        ``(B, num_global_cells, num_states * dim_global)`` -> ``(B, num_cells, Q, dim)`` holding
+        the halo latents in the halo cells and zeros in the footprint, to be summed with the
+        encoder branches before the fusion stage.
         """
-        halo = self._mapped_halo(latents)
+        halo = self._halo(latents)
         if halo.dim() == 2:
             halo = halo.unsqueeze(0)
         # halo cell indices, recovered from the persistent token positions
@@ -111,8 +123,9 @@ class GlobalHaloInjector(torch.nn.Module):
 
     def forward(self, tokens: torch.Tensor, latents: torch.Tensor) -> torch.Tensor:
         """
-        tokens: (B, num_aux + num_cells * Q, D); latents: (num_global_cells, dim_global) or
-        (B, num_global_cells, dim_global). Returns a new tensor; footprint tokens are unchanged.
+        tokens: (B, num_aux + num_cells * Q, D); latents: (num_global_cells, num_states *
+        dim_global) or (B, num_global_cells, num_states * dim_global). Returns a new tensor;
+        footprint tokens are unchanged.
         """
         halo = self.halo_tokens(latents)
         if halo.dim() == 2:
