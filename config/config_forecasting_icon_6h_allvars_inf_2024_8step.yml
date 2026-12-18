@@ -1,0 +1,23 @@
+# 8-step inference on 2024 for the 1-step and the 2-step model: one overlay, so both draw the same
+# inits (the hindcasts hold every 2024 init, so the global halo drops none)
+test_config:
+  start_date: 2024-01-01T00:00
+  end_date: 2024-12-31T18:00
+  shuffle: True
+  samples_per_mini_epoch: 120
+  output:
+    num_samples: 5  # per GPU rank
+    streams: ['ICON']
+  forecast:
+    num_steps: 8
+
+streams:
+  ICON:
+    max_num_targets: -1
+
+data_loading:
+  # as in the 20-step overlay: the drawn inits depend on num_workers
+  num_workers: 1
+  repeat_data_in_mini_epoch: False  # the training configs repeat; at test, no duplicate inits
+  memory_pinning: False
+  rng_seed: 11828
