@@ -1,0 +1,37 @@
+# 6 h ICON AE, 2 target vars vs all 72, both 300 mini-epochs, paired 2024 dates (seed 11828, 4 GPUs):
+#   yund00cn = rekb4wyt@300 (2-var AE), lsoegtnj = d9dc58oj@300 (all-var AE)
+#   .venv/bin/evaluate --config config/evaluate/eval_config_ae_icon_6h_2var_vs_allvars_2024.yml
+
+max_workers: 16
+
+global_plotting_options:
+  image_format: png
+  animation_format: mp4
+  dpi_val: 200
+  regions: ["icon"]
+
+evaluation:
+  metrics:
+    - rmse
+    - mae
+    - psd:
+        psd_method: "fft"
+        psd_regrid_resolution: 0.01
+  regions: ["global"]
+  summary_plots: true
+  summary_dir: "./plots/"
+  plot_ensemble: false
+  print_summary: false
+
+default_streams:
+  ICON:
+    channels: ["QV_850", "U_10M"]
+    evaluation:
+      sample: "all"
+      forecast_step: "all"
+
+run_ids:
+  yund00cn:
+    label: "AE 2 vars, 300 mini-epochs"
+  lsoegtnj:
+    label: "AE all vars (72), 300 mini-epochs"

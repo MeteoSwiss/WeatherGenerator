@@ -1,0 +1,16 @@
+# 2024 AE inference of the all-var 6 h ICON AE (ksw2ww2k 0-101 -> d9dc58oj 102-300) at mini-epoch 300.
+# Same overlay, seed and 4 GPUs as the 2-var AE inferences zemzrza8 / yund00cn -> same 120 dates.
+# Starts only after d9dc58oj part 2 (3219279) completes.
+#   cd /e/home/jusers/sivalingam2/jupiter/WeatherGenerator
+#   ../WeatherGenerator-private/hpc/launch-slurm.py --pipeline config/pipeline_ae_icon_6h_allvars_inf_2024.yml
+stages:
+  - name: ae6hinf
+    stage: inference
+    from_run_id: d9dc58oj
+    mini_epoch: 300
+    config_files:
+      - config/config_ae_icon_6h_allvars_inf_2024.yml
+    nodes: 1
+    slurm_args:
+      - "--time=06:00:00"
+      - "--dependency=afterok:3219279"

@@ -1,0 +1,53 @@
+# All-var 6 h ICON AE (d9dc58oj@300) 2024 inference lsoegtnj: headline variables.
+#   .venv/bin/evaluate --config config/evaluate/eval_config_ae_icon_6h_allvars_2024.yml
+
+max_workers: 16
+
+global_plotting_options:
+  image_format: png
+  animation_format: mp4
+  dpi_val: 200
+  regions: ["icon"]
+  ICON:
+    use_datashader: true
+    add_borders: true
+    feature_resolution: "10m"
+    QV_850:
+      vmin: 0.0
+      vmax: 0.0125
+    U_10M:
+      vmin: -11.0
+      vmax: 11.0
+    V_10M:
+      vmin: -11.0
+      vmax: 11.0
+
+evaluation:
+  metrics:
+    - rmse
+    - mae
+    - psd:
+        psd_method: "fft"
+        psd_regrid_resolution: 0.01
+  regions: ["global"]
+  summary_plots: true
+  summary_dir: "./plots/"
+  plot_ensemble: false
+  print_summary: false
+
+run_ids:
+  lsoegtnj:
+    label: "AE all vars (72), 300 mini-epochs"
+    streams:
+      ICON:
+        channels: ["U_10M", "V_10M", "T_2M", "U_850", "V_850", "T_850", "QV_850", "FI_500"]
+        evaluation:
+          sample: "all"
+          forecast_step: "all"
+        plotting:
+          sample: [15, 17, 64, 48, 38, 13, 34, 37, 65, 16]
+          forecast_step: "all"
+          data_plots:
+            - maps:
+                predictions: [image]
+                target: [image]
