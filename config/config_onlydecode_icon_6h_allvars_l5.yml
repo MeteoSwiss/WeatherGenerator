@@ -210,11 +210,14 @@ training_config:
     }
 
   # decoded leads: offset .. offset + num_steps - 1 (lead 0 = the global model's encoded analysis,
-  # leads >= 1 its rollout); every output step of a sample is decoded and enters the loss
+  # leads >= 1 its rollout); every output step of a sample is decoded and enters the loss.
+  # offset 0, num_steps 1: decode only the encoded initial state (lead 0) into the input window.
+  # Each decoded step keeps ~15 GB of decoder activations until backward (573990 targets), so
+  # 4 rollout leads OOM on 4x GH200 under FSDP.
   forecast :
       time_step: 06:00:00
-      offset: 1
-      num_steps: 2   # 4 OOMs on 4x GH200 under FSDP (573990 targets per step)
+      offset: 0
+      num_steps: 1
       policy: "fixed"
 
 
