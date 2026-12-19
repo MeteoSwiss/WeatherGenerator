@@ -162,7 +162,7 @@ training_config:
   # training_mode: "masking", "student_teacher", "latent_loss"
   training_mode: ["masking"]
 
-  num_mini_epochs: 150
+  num_mini_epochs: 300   # as the AE stage: the decoder trains from scratch
   samples_per_mini_epoch: 4096
   shuffle: True
 

@@ -1,0 +1,14 @@
+# Decoder-only baseline for the global-halo chain (pipeline_ae_fc_icon_6h_allvars_global_halo_g0.yml):
+# the ICON decoder trained from scratch on the global model's raw L5 latents (lead 0), launched like
+# that chain's AE stage (300 mini-epochs, 8 nodes, 4 chained 12 h jobs)
+parallelize: true
+
+stages:
+  - name: onlydecode
+    stage: train
+    config_files:
+      - config/config_onlydecode_icon_6h_allvars_l5.yml
+    nodes: 8
+    chain_jobs: 4
+    slurm_args:
+      - "--time=12:00:00"
