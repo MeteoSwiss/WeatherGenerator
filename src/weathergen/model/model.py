@@ -20,6 +20,7 @@ from torch.utils.checkpoint import checkpoint
 
 from weathergen.common.config import Config
 from weathergen.datasets.batch import ModelBatch
+from weathergen.datasets.global_latent_hindcasts import global_latents_mode
 from weathergen.datasets.healpix_grid import (
     NativeGrid,
     forecast_level,
@@ -206,6 +207,26 @@ class Model(torch.nn.Module):
         self.register_token_idxs = list(range(cf.num_register_tokens))
         self.aux_token_idxs = list(range(cf.num_register_tokens + cf.num_class_tokens))
         self.num_aux_tokens = cf.num_register_tokens + cf.num_class_tokens
+        self.onlydecode = global_latents_mode(cf) == "onlydecode"
+
+    def _check_onlydecode(self) -> None:
+        """The global latents are the decoder tokens as they are: one per forecast-grid cell, of
+        the global model's width (the sampler checks global_halo.dim against the hindcasts)."""
+        cf = self.cf
+        dim = int(cf.global_halo.get("dim", 2048))
+        assert cf.ae_global_dim_embed == dim, (
+            f"global_halo.mode onlydecode feeds the {dim}-dim global latents to the decoders: "
+            f"set ae_global_dim_embed to {dim} (is {cf.ae_global_dim_embed})"
+        )
+        assert cf.ae_local_num_queries == 1, (
+            "global_halo.mode onlydecode has one latent per cell: set ae_local_num_queries to 1"
+        )
+        if is_root():
+            logger.info(
+                f"global_halo onlydecode: decoding the global latents of {self.num_healpix_cells}"
+                f" cells (level {self.healpix_level}, dim {dim}); no encoder, fusion or forecast"
+                " engine"
+            )
 
     def _create_latent_pred_head(
         self, global_cfg, name, loss_cfg, use_class_token, use_patch_token
@@ -245,6 +266,12 @@ class Model(torch.nn.Module):
             n: int(cf.streams[n].get("healpix_level", cf.healpix_level)) for n in stream_names
         }
         levels = sorted(set(level_of.values()))
+
+        # onlydecode: the global latents are the decoders' only input (no encoder, fusion, halo
+        # mapping or forecast engine); the encoder dicts stay empty
+        if self.onlydecode:
+            self._check_onlydecode()
+            levels = []
         reduce_op = cf.get("encoder_fusion_reduce", "avg")
 
         self.encoders = torch.nn.ModuleDict()
@@ -283,7 +310,7 @@ class Model(torch.nn.Module):
 
         # lateral boundaries: halo tokens replaced by global-model latents at every step
         global_halo = cf.get("global_halo")
-        if global_halo is not None and global_halo.get("inject", True):
+        if global_latents_mode(cf) == "forecast" and global_halo.get("inject", True):
             from_stream = (cf.get("fe_healpix_active_region") or {}).get("from_stream")
             assert from_stream is not None, (
                 "global_halo needs fe_healpix_active_region.from_stream to define the footprint"
@@ -318,23 +345,27 @@ class Model(torch.nn.Module):
 
         # every grid_F cell must be fed by at least one encoder branch, or be a halo cell that
         # the global halo fills (at t0 and before every forecast step)
-        coverage_masks = np.stack([r.dst_coverage() for r in self.regridders.values()])
-        coverage = coverage_masks.sum(axis=0)
-        if self.global_halo is not None:
-            coverage = coverage + self.global_halo.halo_mask()
-        assert coverage.min() >= 1, (
-            f"{int((coverage == 0).sum())} forecast-grid cells receive no contribution from any "
-            "encoder; check the streams' healpix_active_region against fe_healpix_active_region"
-        )
-        if cf.get("encoder_fusion_norm", False):
-            # coverage_masks rows follow self.regridders' insertion order, i.e. sorted levels
-            self.fusion_norms = torch.nn.ModuleDict(
-                {str(L): BranchNorm(cf, coverage_masks[i]) for i, L in enumerate(levels)}
+        if not self.onlydecode:
+            coverage_masks = np.stack([r.dst_coverage() for r in self.regridders.values()])
+            coverage = coverage_masks.sum(axis=0)
+            if self.global_halo is not None:
+                coverage = coverage + self.global_halo.halo_mask()
+            assert coverage.min() >= 1, (
+                f"{int((coverage == 0).sum())} forecast-grid cells receive no contribution from "
+                "any encoder; check the streams' healpix_active_region against "
+                "fe_healpix_active_region"
             )
-        self.fusion = create_fusion_module(cf, coverage_masks)
+            if cf.get("encoder_fusion_norm", False):
+                # coverage_masks rows follow self.regridders' insertion order, i.e. sorted levels
+                self.fusion_norms = torch.nn.ModuleDict(
+                    {str(L): BranchNorm(cf, coverage_masks[i]) for i, L in enumerate(levels)}
+                )
+            self.fusion = create_fusion_module(cf, coverage_masks)
 
         mode_cfg = cf.training_config
-        if cf.fe_num_blocks > 0:
+        if self.onlydecode:
+            self.forecast_engine = IdentityEngine()
+        elif cf.fe_num_blocks > 0:
             self.forecast_engine = ForecastingEngine(cf, mode_cfg, self.num_healpix_cells)
         else:
             self.forecast_engine = IdentityEngine()
@@ -617,7 +648,8 @@ class Model(torch.nn.Module):
         print(f" Learnable queries: {num_params_q_cells:,}")
         print(f" Query Aggregation engine: {num_params_ae_aggregation:,}")
         print(f" Global assimilation engine: {num_params_ae_global:,}")
-        print(f" Encoder fusion: {get_num_parameters(self.fusion):,}")
+        if self.fusion is not None:
+            print(f" Encoder fusion: {get_num_parameters(self.fusion):,}")
         print(f" Latent prediction heads and pre-norm: {num_params_latent_heads:,}")
         print(f" Forecast engine: {num_params_fe:,}")
         if self.global_halo is not None:
@@ -700,6 +732,9 @@ class Model(torch.nn.Module):
 
         output = ModelOutput(batch.get_output_len())
 
+        if self.onlydecode:
+            return self.forward_onlydecode(model_params, batch, output)
+
         tokens, posteriors = self.encode_and_fuse(batch)
         output.add_latent_prediction(0, "posteriors", posteriors)
 
@@ -732,6 +767,28 @@ class Model(torch.nn.Module):
             # decoder predictions
             output = self.predict_decoders(model_params, step, tokens, batch, output)
             # latent predictions (raw and with SSL heads)
+            output = self.predict_latent(step, tokens, batch, output)
+
+        return output
+
+    def forward_onlydecode(
+        self, model_params: ModelParams, batch: ModelBatch, output: ModelOutput
+    ) -> ModelOutput:
+        """Decode the global latents of each output step (valid at its target window, see
+        datasets/global_latent_hindcasts.py), shared by all samples of the batch (one init)."""
+        assert batch.global_latents is not None, "global_halo onlydecode needs global_latents"
+        assert len(batch.global_latents) == len(batch.get_output_idxs())
+        output.add_latent_prediction(0, "posteriors", [])
+
+        for i_step, step in enumerate(batch.get_output_idxs()):
+            cells = batch.global_latents[i_step]
+            assert cells.shape[0] == self.num_healpix_cells, (cells.shape, self.num_healpix_cells)
+            tokens = cells.unsqueeze(0).expand(len(batch), -1, -1)
+            # aux tokens carry nothing here; the decoders drop them
+            aux = tokens.new_zeros((len(batch), self.num_aux_tokens, tokens.shape[-1]))
+            tokens = torch.cat([aux, tokens], dim=1)
+
+            output = self.predict_decoders(model_params, step, tokens, batch, output)
             output = self.predict_latent(step, tokens, batch, output)
 
         return output

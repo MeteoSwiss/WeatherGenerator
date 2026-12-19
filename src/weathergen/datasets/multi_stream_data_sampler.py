@@ -30,7 +30,10 @@ from weathergen.datasets.data_reader_base import (
     TIndex,
 )
 from weathergen.datasets.data_reader_obs import DataReaderObs
-from weathergen.datasets.global_latent_hindcasts import GlobalLatentHindcasts
+from weathergen.datasets.global_latent_hindcasts import (
+    GlobalLatentHindcasts,
+    global_latents_mode,
+)
 from weathergen.datasets.healpix_grid import (
     NativeGrid,
     forecast_level,
@@ -316,15 +319,20 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
 
         ``inject: false`` only restricts the inits to those the hindcasts hold, so runs without the
         halo mapping (baselines, controls) draw the same inits as runs with it.
+
+        ``mode: onlydecode`` (see global_latent_hindcasts.py) always injects: the global latents
+        are the decoders' only input, on a forecast grid at the hindcasts' own level.
         """
-        cfg = cf.get("global_halo")
-        if cfg is None:
+        mode = global_latents_mode(cf)
+        if mode is None:
             return None
+        cfg = cf.global_halo
 
         hindcasts = GlobalLatentHindcasts(
             cfg["hindcasts"], self.grid_F.active_to_global, self.grid_F.level
         )
-        assert self.output_offset == 1, "global_halo needs forecast offset 1"
+        if mode == "forecast":
+            assert self.output_offset == 1, "global_halo needs forecast offset 1"
         assert self.time_step % hindcasts.step == np.timedelta64(0, "s"), (
             f"forecast time_step {self.time_step} is not a multiple of the hindcast step "
             f"{hindcasts.step}"
@@ -339,9 +347,19 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         assert offsets and len(set(offsets)) == len(offsets) and min(offsets) >= 0, (
             f"global_halo.offsets {offsets}: distinct forecast steps >= 0"
         )
+        if mode == "onlydecode":
+            inject = True
+            # output step s already reads the global state valid at its target window, and
+            # without a mapping only one state fits the decoders' width
+            assert offsets == [0], f"global_halo.mode onlydecode needs offsets [0], not {offsets}"
+            assert self.grid_F.level == hindcasts.level, (
+                f"global_halo.mode onlydecode decodes on the hindcasts' level {hindcasts.level}: "
+                f"set fe_healpix_level to {hindcasts.level} (is {self.grid_F.level})"
+            )
 
         gh = SimpleNamespace(
             hindcasts=hindcasts,
+            mode=mode,
             inject=inject,
             offsets=offsets,
             # hindcast steps per forecast-engine call
@@ -349,7 +367,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         )
         if is_root():
             logger.info(
-                f"global_halo ({self._stage}): hindcasts {hindcasts.roots}, "
+                f"global_halo ({self._stage}): mode {mode}, hindcasts {hindcasts.roots}, "
                 f"{hindcasts.num_available} inits available, {hindcasts.num_cells} global cells, "
                 f"offsets {offsets}, inject={inject}"
             )
@@ -360,26 +378,38 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         return tw.t_start + tw.t_window_step * np.asarray(idxs, dtype=np.int64)
 
     def _global_halo_available(self, idxs, fsm: int) -> NDArray:
-        """Inits whose global latents exist for all ``fsm`` forecast-engine calls."""
+        """Inits whose global latents exist for all output steps of ``fsm`` forecast steps."""
         gh = self.global_halo
-        num_calls = max(int(fsm), 1)
-        assert (num_calls - 1 + max(gh.offsets)) * gh.ratio < gh.hindcasts.num_leads, (
-            f"{num_calls} forecast steps with global_halo.offsets {gh.offsets} need more than the "
+        if gh.mode == "onlydecode":
+            output_idxs = range(self.output_offset, self._get_output_length(fsm))
+            last = int(max(output_idxs, default=0))
+        else:
+            last = max(int(fsm), 1) - 1
+        assert (last + max(gh.offsets)) * gh.ratio < gh.hindcasts.num_leads, (
+            f"{fsm} forecast steps with global_halo.offsets {gh.offsets} need more than the "
             f"hindcasts' {gh.hindcasts.num_leads} leads"
         )
         return gh.hindcasts.is_available(self._init_times(idxs))
 
-    def _global_latents(self, idx: TIndex, num_calls: int) -> torch.Tensor:
-        """Global latents of each forecast-engine call: [num_calls, cells, states * dim].
+    def _global_latents(self, idx: TIndex, output_idxs) -> torch.Tensor:
+        """Global latents of each output step: [len(output_idxs), cells, states * dim].
 
-        Call i starts from the state of window [T + i*time_step, ...). The global state k of init
-        b covers [b + k*step, ...), so offset o of call i reads (b = T, k = (i + o) * ratio): o = 0
-        is the global state at the call's input time, o = 1 the one a forecast step later. The
-        states of the offsets are concatenated along the channels, in the order of the offsets.
+        forecast: forecast-engine call i starts from the state of window [T + i*time_step, ...).
+        The global state k of init b covers [b + k*step, ...), so offset o of call i reads
+        (b = T, k = (i + o) * ratio): o = 0 is the global state at the call's input time, o = 1
+        the one a forecast step later. The states of the offsets are concatenated along the
+        channels, in the order of the offsets.
+        onlydecode: output step s decodes window [T + s*time_step, ...), so it reads
+        (b = T, k = s * ratio), the global state at the step's target time.
         """
         gh = self.global_halo
+        num_calls = len(output_idxs)
+        if gh.mode == "onlydecode":
+            base = np.asarray(output_idxs, dtype=np.int64)
+        else:
+            base = np.arange(num_calls)
         t0 = self._init_times([idx])[0]
-        leads = (np.arange(num_calls)[:, None] + np.asarray(gh.offsets)[None, :]) * gh.ratio
+        leads = (base[:, None] + np.asarray(gh.offsets)[None, :]) * gh.ratio
         unique, pos = np.unique(leads, return_inverse=True)
         data = gh.hindcasts.get(t0, unique)[pos.reshape(leads.shape)]
         # [calls, states, cells, dim] -> [calls, cells, states * dim]
@@ -944,8 +974,7 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         batch = self._preprocess_model_batch(batch, source_in_steps, target_in_steps)
 
         if self.global_halo is not None and self.global_halo.inject:
-            num_calls = len(batch.get_output_idxs())
-            batch.source_samples.global_latents = self._global_latents(idx, num_calls)
+            batch.source_samples.global_latents = self._global_latents(idx, batch.get_output_idxs())
 
         return batch
 

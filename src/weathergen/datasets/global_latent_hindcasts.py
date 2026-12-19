@@ -18,6 +18,14 @@ nested HEALPix ids at the global level in the tokenizer convention (phi = lon + 
 ids as ``NativeGrid.active_to_global``.
 
 Only the global tokens under the regional forecast grid are read.
+
+``global_halo.mode`` selects how a run uses the latents:
+
+- ``forecast`` (default): the regional encoders fill the footprint, the global latents fill the
+  halo before every forecast-engine step (model/global_halo.py).
+- ``onlydecode``: no encoder, fusion, halo mapping or forecast engine. The forecast grid is at the
+  hindcasts' own level (fe_healpix_level == global level), and output step s decodes lead
+  ``s * ratio`` as is, i.e. the global state valid at the step's target window.
 """
 
 import glob
@@ -28,6 +36,18 @@ import pathlib
 import numpy as np
 import zarr
 from numpy.typing import NDArray
+
+GLOBAL_LATENT_MODES = ("forecast", "onlydecode")
+
+
+def global_latents_mode(cf) -> str | None:
+    """Mode of ``cf.global_halo`` (None if absent)."""
+    cfg = cf.get("global_halo")
+    if cfg is None:
+        return None
+    mode = cfg.get("mode", "forecast")
+    assert mode in GLOBAL_LATENT_MODES, f"global_halo.mode {mode} not in {GLOBAL_LATENT_MODES}"
+    return mode
 
 
 def global_cell_ids(active_to_global, level: int, level_global: int) -> NDArray:
