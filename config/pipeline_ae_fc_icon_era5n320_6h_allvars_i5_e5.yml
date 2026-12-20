@@ -1,0 +1,39 @@
+# ICON + ERA5 N320 chain without global latent injection (ICON@L5 + ERA5 N320@L5 encoders, forecast and decode
+# on L8, only ICON decoded): AE 300 -> 2-step 150 -> 8-step 50. Same stages, nodes and chained
+# jobs as pipeline_ae_fc_icon_6h_allvars_global_halo_g0.yml, minus its 1-step stage (that one
+# only exists to use the 2005-2022 ICON years the global hindcasts lack; here every stage
+# trains on 2005-2022).
+parallelize: true
+
+stages:
+  - name: ae
+    stage: train
+    config_files:
+      - config/config_ae_icon_era5n320_6h_allvars_i5_e5.yml
+    nodes: 8
+    chain_jobs: 4
+    slurm_args:
+      - "--time=12:00:00"
+
+  # 2-step with the 16-ring halo, filled by the ERA5 N320 encoding at t0
+  - name: fc2step
+    stage: train
+    from_run_id: STAGE.ae
+    mini_epoch: 300
+    config_files:
+      - config/config_forecasting_icon_era5n320_6h_allvars_i5_e5_2step.yml
+    nodes: 8
+    chain_jobs: 5
+    slurm_args:
+      - "--time=12:00:00"
+
+  - name: fc8step
+    stage: train
+    from_run_id: STAGE.fc2step
+    mini_epoch: 150
+    config_files:
+      - config/config_forecasting_icon_era5n320_6h_allvars_i5_e5_8step_ft.yml
+    nodes: 8
+    chain_jobs: 4
+    slurm_args:
+      - "--time=12:00:00"
