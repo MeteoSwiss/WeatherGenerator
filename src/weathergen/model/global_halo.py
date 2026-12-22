@@ -12,8 +12,9 @@
 Before every forecast-engine step the halo tokens (forecast-grid cells outside the regional data
 footprint) are replaced by global latents. The global latents live on a coarser HEALPix level:
 each halo cell takes its ancestor's token. With one global state per step (e.g. the one at the
-step's input time) the token is injected as is; several states (concatenated along the channels)
-are mapped to the regional latent width by an MLP.
+step's input time) the token is injected as is; several states (e.g. the ones before, at and after
+the step's input time, concatenated along the channels) are mapped to the regional latent width by
+an MLP.
 """
 
 import numpy as np

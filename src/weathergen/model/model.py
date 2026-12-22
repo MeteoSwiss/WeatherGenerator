@@ -718,7 +718,7 @@ class Model(torch.nn.Module):
         # roll-out in latent space, iterate and generate output over requested output steps
         for i_step, step in enumerate(batch.get_output_idxs()):
             if self.global_halo is not None:
-                # global latents valid at this step's input time (global_latent_hindcasts.py)
+                # this step's global latents (MultiStreamDataSampler._global_latents)
                 assert batch.global_latents is not None, "global_halo needs batch.global_latents"
                 tokens = self.global_halo(tokens, batch.global_latents[i_step])
 

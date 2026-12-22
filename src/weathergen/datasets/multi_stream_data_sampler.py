@@ -336,8 +336,8 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         )
         inject = bool(cfg.get("inject", True))
         offsets = [int(o) for o in cfg.get("offsets", [0])]
-        assert offsets and len(set(offsets)) == len(offsets) and min(offsets) >= 0, (
-            f"global_halo.offsets {offsets}: distinct forecast steps >= 0"
+        assert offsets and len(set(offsets)) == len(offsets), (
+            f"global_halo.offsets {offsets}: distinct forecast steps"
         )
 
         gh = SimpleNamespace(
@@ -346,6 +346,8 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             offsets=offsets,
             # hindcast steps per forecast-engine call
             ratio=int(self.time_step // hindcasts.step),
+            # forecast steps the global run starts before the init's window (negative offsets)
+            lag=max(0, -min(offsets)),
         )
         if is_root():
             logger.info(
@@ -359,30 +361,37 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
         tw = self.time_window_handler
         return tw.t_start + tw.t_window_step * np.asarray(idxs, dtype=np.int64)
 
+    def _global_halo_runs(self, idxs) -> NDArray:
+        """Init of the global run each regional init reads: datetime64[s]."""
+        gh = self.global_halo
+        return gh.hindcasts.init_of(self._init_times(idxs)) - gh.lag * self.time_step
+
     def _global_halo_available(self, idxs, fsm: int) -> NDArray:
         """Inits whose global latents exist for all ``fsm`` forecast-engine calls."""
         gh = self.global_halo
         num_calls = max(int(fsm), 1)
-        assert (num_calls - 1 + max(gh.offsets)) * gh.ratio < gh.hindcasts.num_leads, (
+        assert (num_calls - 1 + max(gh.offsets) + gh.lag) * gh.ratio < gh.hindcasts.num_leads, (
             f"{num_calls} forecast steps with global_halo.offsets {gh.offsets} need more than the "
             f"hindcasts' {gh.hindcasts.num_leads} leads"
         )
-        return gh.hindcasts.is_available(gh.hindcasts.init_of(self._init_times(idxs)))
+        return gh.hindcasts.is_available(self._global_halo_runs(idxs))
 
     def _global_latents(self, idx: TIndex, num_calls: int) -> torch.Tensor:
         """Global latents of each forecast-engine call: [num_calls, cells, states * dim].
 
-        Call i starts from the state of window [T + i*time_step, ...). The global state k of init
-        b covers [b + k*step, b + (k + 1)*step). b is the init whose window holds T (b = T for
-        inits on the hindcast grid, e.g. b = 00 for T = 03 with 6-hourly hindcasts), so offset o of
-        call i reads k = (i + o) * ratio, the state whose window holds T + (i + o) * time_step:
-        o = 0 at the call's input time, o = 1 a forecast step later. The states of the offsets are
-        concatenated along the channels, in the order of the offsets.
+        Call i forecasts T + i*time_step -> T + (i + 1)*time_step. Offset o reads the global state
+        whose window holds T + (i + o)*time_step: o = 0 at the call's input time, 1 at its target
+        time, -1 a forecast step before its input time. All states come from one global run b,
+        whose state k covers [b + k*step, b + (k + 1)*step). b is the init whose window holds T
+        (00 for T = 03 with 6-hourly hindcasts), or ``lag`` forecast steps earlier with negative
+        offsets: with offsets [-1, 0, 1], T = 03 reads the 18 run, whose encoded window ends at
+        00, at k = i, i + 1, i + 2. The states are concatenated along the channels, in the order
+        of the offsets.
         """
         gh = self.global_halo
-        t0 = self._init_times([idx])[0]
-        b = gh.hindcasts.init_of([t0])[0]
-        leads = (np.arange(num_calls)[:, None] + np.asarray(gh.offsets)[None, :]) * gh.ratio
+        b = self._global_halo_runs([idx])[0]
+        steps = np.arange(num_calls)[:, None] + np.asarray(gh.offsets)[None, :]
+        leads = (steps + gh.lag) * gh.ratio
         unique, pos = np.unique(leads, return_inverse=True)
         data = gh.hindcasts.get(b, unique)[pos.reshape(leads.shape)]
         # [calls, states, cells, dim] -> [calls, cells, states * dim]

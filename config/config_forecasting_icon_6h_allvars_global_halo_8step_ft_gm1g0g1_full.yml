@@ -7,10 +7,6 @@
 # granted to it by virtue of its status as an intergovernmental organisation
 # nor does it submit to any jurisdiction.
 
-# Variant g0g1 of config_forecasting_icon_6h_allvars_global_halo_2step_full.yml: each forecast
-# step injects the global states at and one forecast step after its input time, concatenated and
-# mapped by the MLP (global_halo.offsets [0, 1]).
-
 
 embed_orientation: "channels"
 embed_unembed_mode: "block"
@@ -79,16 +75,17 @@ fe_healpix_active_region:
   rings: 16
 
 # lateral boundaries from the global model, read from its hindcast zips (see
-# datasets/global_latent_hindcasts.py): forecast step s reads leads s-1 + offsets of the global
-# run of the same init
+# datasets/global_latent_hindcasts.py)
 global_halo:
   hindcasts: [/e/scratch/e-ext-2025e01-128/latent_hindcasts/sdnbfpve-v2-raw-2016-2024]
   inject: True
   # global states each forecast step injects, in forecast steps from the step's input time t:
-  # [0] = state at t, [1] = state at t + 6 h (each injected as is), [0, 1] = both concatenated
-  # and mapped by an MLP without LayerNorm (4096 -> 4096 -> 2048)
-  offsets: [0, 1]
-  mlp_hidden_factor: 1       # offsets [0, 1] only
+  # -1 = the 6 h window before the one holding t, 0 = the window holding t, 1 = the next one.
+  # Offset -1 starts the global run one window before the init's (init 00 reads the 18 run),
+  # so step s reads its leads s-1, s, s+1: only step 1 sees the encoded state (lead 0).
+  # The states are concatenated and mapped by an MLP without LayerNorm (6144 -> 6144 -> 2048)
+  offsets: [-1, 0, 1]
+  mlp_hidden_factor: 1
 
 encoder_fusion_mode: sum # "sum", "concat_mlp", "perceiver"
 encoder_fusion_norm: False # per-level LayerNorm on each encoder's regridded latent before fusion
@@ -111,14 +108,15 @@ latent_noise_saturate_encodings: 5
 latent_noise_use_additive_noise: False
 latent_noise_deterministic_latents: True
 
-freeze_modules: ""
+# encoders and decoders frozen; fusion, forecast_engine and global_halo stay trainable
+freeze_modules: "encoders|regridders|q_cells|latent_pre_norm|latent_heads|embed_target_coords|target_token_engines|pred_heads"
 load_chkpt: {}
 
 norm_type: "LayerNorm"
 
 #####################################
 
-streams_directory: "./config/streams/icon_jupiter_allvars/"  # same streams as the AE
+streams_directory: "./config/streams/icon_jupiter_allvars_chweights/"  # AE streams + santis channel weights (train loss only)
 streams: ???
 
 # type of zarr_store
@@ -167,7 +165,7 @@ training_config:
   # training_mode: "masking", "student_teacher", "latent_loss"
   training_mode: ["masking"]
 
-  num_mini_epochs: 150
+  num_mini_epochs: 50   # fine-tuning (user 12-14)
   samples_per_mini_epoch: 4096
   shuffle: True
 
@@ -217,7 +215,7 @@ training_config:
   forecast :
       time_step: 06:00:00
       offset: 1
-      num_steps: 2
+      num_steps: 8
       policy: "fixed"
 
 
@@ -275,7 +273,7 @@ wgtags:
   # issue number.
   # Expected values are lowercase strings with no spaces, just underscores:
   # Examples: "rollout_ablation_grid"
-  exp: "fc_icon_6h_allvars_gh_g0g1"
+  exp: "fc_icon_6h_allvars_gh_ft_gm1g0g1"
   # *** Experiment-specific tags ***
   # All extra tags (including lists, dictionaries, etc.) are treated
   # as strings by mlflow, so treat all extra tags as simple string key: value pairs.

@@ -75,16 +75,17 @@ fe_healpix_active_region:
   rings: 16
 
 # lateral boundaries from the global model, read from its hindcast zips (see
-# datasets/global_latent_hindcasts.py): forecast step s reads leads s-1 + offsets of the global
-# run of the same init
+# datasets/global_latent_hindcasts.py)
 global_halo:
   hindcasts: [/e/scratch/e-ext-2025e01-128/latent_hindcasts/sdnbfpve-v2-raw-2016-2024]
   inject: True
   # global states each forecast step injects, in forecast steps from the step's input time t:
-  # [0] = state at t, [1] = state at t + 6 h (each injected as is), [0, 1] = both concatenated
-  # and mapped by an MLP without LayerNorm (4096 -> 4096 -> 2048)
-  offsets: [0]
-  mlp_hidden_factor: 1       # offsets [0, 1] only
+  # -1 = the 6 h window before the one holding t, 0 = the window holding t, 1 = the next one.
+  # Offset -1 starts the global run one window before the init's (inits 00 .. 05 read the 18 run),
+  # so step s reads its leads s-1, s, s+1: only step 1 sees the encoded state (lead 0).
+  # The states are concatenated and mapped by an MLP without LayerNorm (6144 -> 6144 -> 2048)
+  offsets: [-1, 0, 1]
+  mlp_hidden_factor: 1
 
 encoder_fusion_mode: sum # "sum", "concat_mlp", "perceiver"
 encoder_fusion_norm: False # per-level LayerNorm on each encoder's regridded latent before fusion
@@ -107,14 +108,15 @@ latent_noise_saturate_encodings: 5
 latent_noise_use_additive_noise: False
 latent_noise_deterministic_latents: True
 
-freeze_modules: ""
+# encoders and decoders frozen; fusion, forecast_engine and global_halo stay trainable
+freeze_modules: "encoders|regridders|q_cells|latent_pre_norm|latent_heads|embed_target_coords|target_token_engines|pred_heads"
 load_chkpt: {}
 
 norm_type: "LayerNorm"
 
 #####################################
 
-streams_directory: "./config/streams/icon_jupiter_allvars/"  # same streams as the AE
+streams_directory: "./config/streams/icon_jupiter_1h_allvars_chweights/"  # AE streams + santis channel weights (train loss only)
 streams: ???
 
 # type of zarr_store
@@ -163,7 +165,7 @@ training_config:
   # training_mode: "masking", "student_teacher", "latent_loss"
   training_mode: ["masking"]
 
-  num_mini_epochs: 150
+  num_mini_epochs: 50   # fine-tuning (user 12-14)
   samples_per_mini_epoch: 4096
   shuffle: True
 
@@ -171,8 +173,8 @@ training_config:
   start_date: 2016-01-01T00:00
   end_date: 2022-12-31T00:00
 
-  time_window_step: 06:00:00
-  time_window_len: 06:00:00
+  time_window_step: 01:00:00
+  time_window_len: 01:00:00
 
   learning_rate_scheduling :
     lr_start: 1e-6
@@ -213,7 +215,7 @@ training_config:
   forecast :
       time_step: 06:00:00
       offset: 1
-      num_steps: 2
+      num_steps: 8
       policy: "fixed"
 
 
@@ -222,6 +224,9 @@ validation_config:
 
   samples_per_mini_epoch: 256
   shuffle: True
+  # validation and test: inits at 00/06/12/18 only (windows counted from start_date at
+  # 00 UTC), the candidates of the 6 h runs; training draws every hour
+  sample_stride: 6
 
   start_date: 2023-10-01T00:00
   end_date: 2023-12-31T00:00
@@ -248,6 +253,8 @@ validation_config:
 
 # test config; full test config is merge of validation and test config
 # test config is used by default when running inference
+test_config:
+  sample_stride: 6
 
 # Tags for experiment tracking
 # These tags will be logged in MLFlow along with completed runs for train, eval, val
@@ -271,7 +278,7 @@ wgtags:
   # issue number.
   # Expected values are lowercase strings with no spaces, just underscores:
   # Examples: "rollout_ablation_grid"
-  exp: "fc_icon_6h_allvars_gh"
+  exp: "fc_icon_6h_allvars_1hwin_gh_ft_gm1g0g1"
   # *** Experiment-specific tags ***
   # All extra tags (including lists, dictionaries, etc.) are treated
   # as strings by mlflow, so treat all extra tags as simple string key: value pairs.

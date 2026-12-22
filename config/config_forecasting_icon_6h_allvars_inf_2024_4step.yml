@@ -1,0 +1,23 @@
+# 4-step inference on 2024: end_date is 96 h (= 16 steps) earlier than in the 20-step overlay
+# (config_forecasting_icon_6h_allvars_global_halo_inf_2024_20step.yml), so both have the same
+# candidate inits and, with the same seed, draw the same 120.
+test_config:
+  start_date: 2024-01-01T00:00
+  end_date: 2024-12-27T18:00
+  shuffle: True
+  samples_per_mini_epoch: 120
+  output:
+    num_samples: 5  # per GPU rank
+    streams: ['ICON']
+  forecast:
+    num_steps: 4
+
+streams:
+  ICON:
+    max_num_targets: -1
+
+data_loading:
+  num_workers: 1
+  repeat_data_in_mini_epoch: False
+  memory_pinning: False
+  rng_seed: 11828

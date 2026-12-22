@@ -1,12 +1,13 @@
-# Global-halo chain with the global latent at the step's input time (g0, offsets [0]):
-# AE 300 -> 1-step 150 -> 2-step g0 150 -> 8-step g0 50 (+ inferences)
+# Hourly-window global-halo chain with three states of the global run whose analysis window ends
+# before the init (G-1, ~G0, ~G1 at step 1; global_halo.offsets [-1, 0, 1]):
+# AE 300 -> 1-step 150 -> 2-step 150 -> 8-step 50 (+ inferences)
 parallelize: true
 
 stages:
   - name: ae
     stage: train
     config_files:
-      - config/config_ae_icon_6h_allvars_full.yml
+      - config/config_ae_icon_1h_allvars_full.yml
     nodes: 8
     chain_jobs: 4
     slurm_args:
@@ -18,7 +19,7 @@ stages:
     from_run_id: STAGE.ae
     mini_epoch: 300
     config_files:
-      - config/config_forecasting_icon_6h_allvars_1step_full.yml
+      - config/config_forecasting_icon_6h_allvars_1hwin_1step_full.yml
     nodes: 8
     chain_jobs: 4
     slurm_args:
@@ -30,7 +31,7 @@ stages:
     from_run_id: STAGE.fc1step
     mini_epoch: 150
     config_files:
-      - config/config_forecasting_icon_6h_allvars_global_halo_2step_full.yml
+      - config/config_forecasting_icon_6h_allvars_1hwin_global_halo_2step_gm1g0g1_full.yml
     nodes: 8
     chain_jobs: 5
     slurm_args:
@@ -41,7 +42,7 @@ stages:
     from_run_id: STAGE.fcgh2step
     mini_epoch: 150
     config_files:
-      - config/config_forecasting_icon_6h_allvars_global_halo_8step_ft_full.yml
+      - config/config_forecasting_icon_6h_allvars_1hwin_global_halo_8step_ft_gm1g0g1_full.yml
     nodes: 8
     chain_jobs: 4
     slurm_args:
