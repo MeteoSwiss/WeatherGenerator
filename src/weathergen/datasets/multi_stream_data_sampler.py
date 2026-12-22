@@ -367,21 +367,24 @@ Set repeat_data_in_mini_epoch to True if this is undesired."
             f"{num_calls} forecast steps with global_halo.offsets {gh.offsets} need more than the "
             f"hindcasts' {gh.hindcasts.num_leads} leads"
         )
-        return gh.hindcasts.is_available(self._init_times(idxs))
+        return gh.hindcasts.is_available(gh.hindcasts.init_of(self._init_times(idxs)))
 
     def _global_latents(self, idx: TIndex, num_calls: int) -> torch.Tensor:
         """Global latents of each forecast-engine call: [num_calls, cells, states * dim].
 
         Call i starts from the state of window [T + i*time_step, ...). The global state k of init
-        b covers [b + k*step, ...), so offset o of call i reads (b = T, k = (i + o) * ratio): o = 0
-        is the global state at the call's input time, o = 1 the one a forecast step later. The
-        states of the offsets are concatenated along the channels, in the order of the offsets.
+        b covers [b + k*step, b + (k + 1)*step). b is the init whose window holds T (b = T for
+        inits on the hindcast grid, e.g. b = 00 for T = 03 with 6-hourly hindcasts), so offset o of
+        call i reads k = (i + o) * ratio, the state whose window holds T + (i + o) * time_step:
+        o = 0 at the call's input time, o = 1 a forecast step later. The states of the offsets are
+        concatenated along the channels, in the order of the offsets.
         """
         gh = self.global_halo
         t0 = self._init_times([idx])[0]
+        b = gh.hindcasts.init_of([t0])[0]
         leads = (np.arange(num_calls)[:, None] + np.asarray(gh.offsets)[None, :]) * gh.ratio
         unique, pos = np.unique(leads, return_inverse=True)
-        data = gh.hindcasts.get(t0, unique)[pos.reshape(leads.shape)]
+        data = gh.hindcasts.get(b, unique)[pos.reshape(leads.shape)]
         # [calls, states, cells, dim] -> [calls, cells, states * dim]
         data = data.transpose(0, 2, 1, 3).reshape(num_calls, data.shape[2], -1)
         return torch.from_numpy(np.ascontiguousarray(data, dtype=np.float32))

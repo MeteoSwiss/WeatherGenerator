@@ -92,6 +92,8 @@ class GlobalLatentHindcasts:
         zs.close()
         self.level = int(round(np.log(num_tokens / 12) / np.log(4)))
         assert 12 * 4**self.level == num_tokens, f"{num_tokens} tokens are not a HEALPix level"
+        self._step_s = int(self.step / np.timedelta64(1, "s"))
+        assert (self._inits % self._step_s == 0).all(), f"inits off the {self.step} grid"
 
         self.cell_ids = global_cell_ids(active_to_global, level, self.level)
         self.num_cells = self.cell_ids.size
@@ -99,6 +101,11 @@ class GlobalLatentHindcasts:
     @property
     def num_available(self) -> int:
         return self._inits.size
+
+    def init_of(self, times) -> NDArray:
+        """The init whose encoded window [init, init + step) holds each time: datetime64[s]."""
+        t = _seconds(times)
+        return (t - t % self._step_s).astype("datetime64[s]")
 
     def is_available(self, times) -> NDArray:
         return np.isin(_seconds(times), self._inits)
